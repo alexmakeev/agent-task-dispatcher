@@ -1,0 +1,7 @@
+{
+ "label": "synthetic-agy",
+ "argv": [],
+ "env": {},
+ "t": 0,
+ "stdin": "{\"artifactDirectoryPath\": \"/tmp/demo/artifacts\", \"continuationActive\": false, \"conversationId\": \"00000000-0000-4000-8000-000000000003\", \"cwd\": \"/tmp/demo\", \"error\": \"\", \"executionNum\": 1, \"fullyIdle\": true, \"hookEventName\": \"Stop\", \"lastUserInput\": \"Synthetic prompt.\", \"modelName\": \"demo-model\", \"rootConversationId\": \"00000000-0000-4000-8000-000000000003\", \"terminationReason\": \"completed\", \"transcriptPath\": \"/tmp/demo/transcript.jsonl\", \"workspacePaths\": [\"/tmp/demo\"]}"
+}

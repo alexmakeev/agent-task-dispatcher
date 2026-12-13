@@ -1,0 +1,7 @@
+{
+ "label": "synthetic-codex",
+ "argv": [],
+ "env": {},
+ "t": 0,
+ "stdin": "{\"session_id\": \"00000000-0000-4000-8000-000000000002\", \"turn_id\": \"00000000-0000-4000-8000-0000000000b1\", \"transcript_path\": null, \"cwd\": \"/tmp/demo\", \"hook_event_name\": \"Stop\", \"model\": \"demo-model\", \"permission_mode\": \"default\", \"stop_hook_active\": false, \"last_assistant_message\": \"Synthetic final answer.\"}"
+}

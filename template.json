@@ -1,0 +1,15 @@
+{
+  "task_id": "example-review-01",
+  "title": "Проверка документации",
+  "brief": "Проверить согласованность терминов в приложенном пакете.",
+  "preset": "astra",
+  "host": "mac",
+  "folder": "/workspace/review",
+  "capabilities": ["read", "write"],
+  "source": "/example/inbox/review",
+  "refs": [
+    {"kind":"folder","value":"/workspace/review"},
+    {"kind":"file","value":"/workspace/review/notes.md"},
+    {"kind":"url","value":"https://example.org/spec"}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+ "label": "synthetic-claude",
+ "argv": [],
+ "env": {},
+ "t": 0,
+ "stdin": "{\"session_id\": \"00000000-0000-4000-8000-000000000001\", \"transcript_path\": \"/tmp/demo/transcript.jsonl\", \"cwd\": \"/tmp/demo\", \"prompt_id\": \"00000000-0000-4000-8000-0000000000a1\", \"permission_mode\": \"default\", \"effort\": {\"level\": \"medium\"}, \"hook_event_name\": \"Stop\", \"stop_hook_active\": false, \"last_assistant_message\": \"Synthetic final answer.\", \"background_tasks\": [], \"session_crons\": []}"
+}

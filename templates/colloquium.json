@@ -1,0 +1,96 @@
+{
+ "name": "colloquium",
+ "version": 3,
+ "approved": {
+  "by": "оператор",
+  "at": "2026-12-06",
+  "scope": "только workflow Коллоквиум: карточки авторов из run.json с template=colloquium и их отдельные папки, плюс preflight-папки того же прогона"
+ },
+ "profile": "colloquium_full_trust",
+ "coordinator_may_choose_profile": false,
+ "text_profile_allowed": false,
+ "fallback_allowed": false,
+ "harness_profiles": {
+  "claude": {
+   "native_flag": "--dangerously-skip-permissions",
+   "argv_add": [
+    "--dangerously-skip-permissions"
+   ],
+   "argv_forbid": [
+    "--permission-mode",
+    "--sandbox"
+   ],
+   "observe": "system/init.permissionMode",
+   "expect": {
+    "permissionMode": "bypassPermissions"
+   }
+  },
+  "astra": {
+   "native_flag": "--dangerously-bypass-approvals-and-sandbox",
+   "argv_add": [
+    "--dangerously-bypass-approvals-and-sandbox"
+   ],
+   "argv_forbid": [
+    "--sandbox",
+    "--disable"
+   ],
+   "thread": {
+    "sandbox": "danger-full-access",
+    "approvalPolicy": "never"
+   },
+   "observe": "thread/start|thread/resume result",
+   "expect": {
+    "sandbox": "dangerFullAccess",
+    "approvalPolicy": "never"
+   }
+  },
+  "neon": {
+   "native_flag": "--dangerously-skip-permissions",
+   "argv_add": [
+    "--dangerously-skip-permissions",
+    "--mode",
+    "auto"
+   ],
+   "argv_forbid": [
+    "--sandbox",
+    "--settings"
+   ],
+   "observe": "init.permission_mode",
+   "expect": {
+    "permission_mode": "always-proceed"
+   }
+  }
+ },
+ "folders": {
+  "author": "RUN/authors/<author>",
+  "preflight": "RUN/preflight/<harness>-fulltrust-<time>",
+  "one_folder_per_author": true,
+  "foreign_author_folders": "forbidden"
+ },
+ "session_start_checks": [
+  "preflight того же харнесса и того же профиля в изолированной SQLite до старта каждой сессии автора: фактический профиль совпал с expect, записан проверочный файл в рабочей папке и файл вне её (доказательство отсутствия sandbox), SHA-256 сверены",
+  "в самой сессии автора: фактический профиль из нативного события сверяется до первого хода модели; при несовпадении ход останавливается (profile_mismatch), fallback запрещён",
+  "первый ход каждой новой или возобновлённой сессии автора — запись проверочного файла в его папке checks/; без совпавшего SHA-256 работа не передаётся"
+ ],
+ "author_report": "только пути к файлам, SHA-256, размеры и краткий статус; HTML и фрагменты кода в ответе запрещены (ответ с <html, <!doctype или ```html отклоняется)",
+ "on_unsupported": "остановить запуск этого автора, blocker с точной причиной; автора не заменять, профиль не понижать",
+ "process": {
+  "approved": {
+   "by": "оператор",
+   "at": "2026-12-06",
+   "note": "максимально просто: без контейнеров, системных пользователей, смены профиля для ревью и отдельных сессий"
+  },
+  "sessions": "три полноценных рабочих сессии полного доверия, по одной на автора, от плана через взаимное ревью до готового файла; native session ID сохраняется в dispatch и run.json",
+  "folders": "три отдельные папки RUN/authors/<author>; автор пишет только в свою",
+  "transport": "Координатор передаёт пути к файлам: бриф, чужие планы для ревью, две рецензии на свой план; копирование и дробление текста не нужны",
+  "author_rule": "чужие файлы и общие материалы только читать; свои план, рецензии и результаты писать только в своей папке",
+  "stages": [
+   "plan → RUN/authors/<a>/plan.md",
+   "review: один раунд, каждый пишет две рецензии на чужие планы в RUN/authors/<a>/reviews/<reviewer>-on-<target>.md",
+   "build: каждый получает пути ровно двух рецензий на свой план и пишет out/example-<a>.html"
+  ],
+  "report": "в ответе только пути к файлам, SHA-256, размер и краткий статус",
+  "on_break": "прежнее правило безопасного resume (руководство оператора): та же сессия, один resume, иначе новая сессия с проверенного чекпойнта",
+  "write_check": "результат каждого этапа принимается только по фактическому файлу и совпавшему SHA-256; fallback на другой профиль или текстовую выдачу запрещён"
+ }
+}

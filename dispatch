@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "${PYTHON:-python3}" -B "$(dirname "$0")/dispatcher.py" "$@"
