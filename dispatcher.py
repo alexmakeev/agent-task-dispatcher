@@ -49,6 +49,14 @@ CREATE TABLE IF NOT EXISTS dispatch(
  project_id TEXT REFERENCES projects(project_id),
  write_mode TEXT, owned_paths TEXT, shared_locks TEXT, allow_dirty INTEGER NOT NULL DEFAULT 0,
  depth INTEGER NOT NULL DEFAULT 0, parent_task_id TEXT REFERENCES tasks(task_id));
+CREATE TABLE IF NOT EXISTS work_edges(
+ parent_task TEXT NOT NULL REFERENCES tasks(task_id), parent_run TEXT NOT NULL,
+ child_task TEXT PRIMARY KEY REFERENCES tasks(task_id), child_run TEXT NOT NULL UNIQUE,
+ folder TEXT NOT NULL, preset TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS work_requests(
+ message_id TEXT PRIMARY KEY REFERENCES messages(message_id), run_id TEXT NOT NULL, session TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS work_requests_session ON work_requests(run_id,session);
+CREATE INDEX IF NOT EXISTS work_edges_parent ON work_edges(parent_run);
 CREATE TABLE IF NOT EXISTS consultations(
  consult_id TEXT PRIMARY KEY, parent_task_id TEXT NOT NULL REFERENCES tasks(task_id),
  parent_run_id TEXT NOT NULL, caller_preset TEXT NOT NULL, target_preset TEXT NOT NULL,
@@ -864,6 +872,56 @@ def project_archive(slug):
     return project_view(row)
 
 
+def accept_card(db, *, task_id, title, brief, preset, host, folder, source, refs, capabilities,
+                project_id, norm_wm, norm_op, norm_sl, allow_dirty, parent=None):
+    """Insert or replay a validated card inside the caller's write transaction."""
+    if project_id is not None:
+        proj = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+        if proj is None:
+            raise ValueError("unknown project")
+        if proj["archived"]:
+            raise ValueError("project is archived")
+        if host != proj["host"]:
+            raise ValueError("project host mismatch")
+        if folder is None:
+            folder = proj["root_path"]
+        elif not PurePosixPath(folder).is_relative_to(PurePosixPath(proj["root_path"])):
+            raise ValueError("folder outside project root")
+    fp_parts = [title,brief,preset,host,folder,source,refs,capabilities]
+    if project_id is not None:
+        fp_parts.append(project_id)
+    if norm_wm is not None or norm_op is not None or norm_sl is not None or allow_dirty:
+        fp_parts.append({"write_mode": norm_wm, "owned_paths": norm_op, "shared_locks": norm_sl, "allow_dirty": allow_dirty})
+    if parent:
+        fp_parts.append([parent["task_id"], parent["run_id"]])
+    digest = hashlib.sha256(json.dumps(fp_parts,sort_keys=True).encode()).hexdigest()
+    row = db.execute("SELECT run_id,fingerprint FROM dispatch WHERE task_id=?", (task_id,)).fetchone()
+    if row:
+        if digest != row["fingerprint"]:
+            raise ValueError("conflicting task ID")
+        return dict(task_id=task_id,run_id=row["run_id"],accepted=False)
+    roots = db.execute("SELECT root FROM roots WHERE host=?", (host,))
+    if not any(PurePosixPath(folder).is_relative_to(r[0]) for r in roots):
+        raise ValueError("unapproved host/folder")
+    now = time.time()
+    run = str(uuid.uuid4())
+    db.execute("""INSERT INTO tasks(task_id,title,harness,host_ref,adapter,phase,summary,created,verified_at)
+                  VALUES (?,?,?,?,'dispatcher','queued','Заявка принята',?,?)""",(task_id,title,preset,host,now,now))
+    db.execute("""INSERT INTO dispatch(task_id,run_id,fingerprint,brief,requested_model,effort,folder,source,refs,project_id,write_mode,owned_paths,shared_locks,allow_dirty)
+                  VALUES (?,?,?,?,?,'medium',?,?,?,?,?,?,?,?)""",
+               (task_id,run,digest,brief,PRESETS[preset],folder,source,json.dumps(refs),project_id,
+                norm_wm, json.dumps(norm_op) if norm_op is not None else None,
+                json.dumps(norm_sl) if norm_sl is not None else None, int(allow_dirty)))
+    db.execute("INSERT INTO capability_check VALUES (?,?,'pending',NULL)",(run,json.dumps(capabilities)))
+    if parent:
+        db.execute("UPDATE dispatch SET parent_task_id=?,depth=? WHERE task_id=?",
+                   (parent["task_id"], parent["depth"] + 1, task_id))
+        db.execute("INSERT INTO work_edges VALUES (?,?,?,?,?,?)",
+                   (parent["task_id"], parent["run_id"], task_id, run,folder,preset))
+    snapshot(db,task_id,"accepted")
+    return dict(task_id=task_id,run_id=run,accepted=True)
+
+
 def create(title, brief, preset, host, folder=None, task_id=None, source=None, refs=None, capabilities=None, request_key=None, start=None, project_id=None, write_mode=None, owned_paths=None, shared_locks=None, allow_dirty=False):
     if request_key is not None:
         bounded(request_key,256)
@@ -902,43 +960,14 @@ def create(title, brief, preset, host, folder=None, task_id=None, source=None, r
     with old.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         ensure_lease_schema(db)
-        if project_id is not None:
-            proj = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
-            if proj is None:
-                raise ValueError("unknown project")
-            if proj["archived"]:
-                raise ValueError("project is archived")
-            if host != proj["host"]:
-                raise ValueError("project host mismatch")
-            if folder is None:
-                folder = proj["root_path"]
-            elif not PurePosixPath(folder).is_relative_to(PurePosixPath(proj["root_path"])):
-                raise ValueError("folder outside project root")
-        fp_parts = [title,brief,preset,host,folder,source,refs,capabilities]
-        if project_id is not None:
-            fp_parts.append(project_id)
-        if norm_wm is not None or norm_op is not None or norm_sl is not None or allow_dirty:
-            fp_parts.append({"write_mode": norm_wm, "owned_paths": norm_op, "shared_locks": norm_sl, "allow_dirty": allow_dirty})
-        digest = hashlib.sha256(json.dumps(fp_parts,sort_keys=True).encode()).hexdigest()
-        row = db.execute("SELECT run_id,fingerprint FROM dispatch WHERE task_id=?", (task_id,)).fetchone()
-        if row:
-            if digest != row["fingerprint"]:
-                raise ValueError("conflicting task ID")
-            return dict(task_id=task_id,run_id=row["run_id"],accepted=False)
-        roots = db.execute("SELECT root FROM roots WHERE host=?", (host,))
-        if not any(PurePosixPath(folder).is_relative_to(r[0]) for r in roots):
-            raise ValueError("unapproved host/folder")
-        now = time.time()
-        run = str(uuid.uuid4())
-        db.execute("""INSERT INTO tasks(task_id,title,harness,host_ref,adapter,phase,summary,created,verified_at)
-                      VALUES (?,?,?,?,'dispatcher','queued','Заявка принята',?,?)""",(task_id,title,preset,host,now,now))
-        db.execute("""INSERT INTO dispatch(task_id,run_id,fingerprint,brief,requested_model,effort,folder,source,refs,project_id,write_mode,owned_paths,shared_locks,allow_dirty)
-                      VALUES (?,?,?,?,?,'medium',?,?,?,?,?,?,?,?)""",
-                   (task_id,run,digest,brief,PRESETS[preset],folder,source,json.dumps(refs),project_id,
-                    norm_wm, json.dumps(norm_op) if norm_op is not None else None,
-                    json.dumps(norm_sl) if norm_sl is not None else None, int(allow_dirty)))
-        db.execute("INSERT INTO capability_check VALUES (?,?,'pending',NULL)",(run,json.dumps(capabilities)))
-        snapshot(db,task_id,"accepted")
+        result = accept_card(db, task_id=task_id, title=title, brief=brief, preset=preset, host=host,
+                             folder=folder, source=source, refs=refs, capabilities=capabilities,
+                             project_id=project_id, norm_wm=norm_wm, norm_op=norm_op, norm_sl=norm_sl,
+                             allow_dirty=allow_dirty)
+        if not result["accepted"]:
+            return result
+        folder = get(db, task_id)["folder"]
+        run = result["run_id"]
     flush(task_id)
     result = dict(task_id=task_id,run_id=run,accepted=True)
     if start:
@@ -1459,6 +1488,8 @@ def main():
     pc.add_argument("--host",default="mac")
     pc.add_argument("--init-git",action="store_true")
     pc.add_argument("--default-harness")
+    pc.add_argument("--delegate-preset", action="append", choices=PRESETS)
+    pc.add_argument("--delegate-depth", type=int, choices=(1,2))
     pl = proj_cmd.add_parser("list")
     pl.add_argument("--all",action="store_true")
     proj_cmd.add_parser("show").add_argument("slug")
@@ -1644,7 +1675,13 @@ def main():
         value = _lifecycle_board(a.task_id,a.all,a.stale,a.project_id)
     elif a.op=="project":
         if a.project_op == "create":
-            value = project_create(a.slug, a.title, host=a.host, init_git=a.init_git, default_harness=a.default_harness)
+            meta = {}
+            if a.delegate_preset or a.delegate_depth is not None:
+                if not a.delegate_preset or a.delegate_depth is None or a.host != "mac":
+                    raise ValueError("delegation requires Mac, --delegate-preset and --delegate-depth")
+                meta["delegation"] = dict(presets=sorted(set(a.delegate_preset)),max_depth=a.delegate_depth)
+            value = project_create(a.slug, a.title, host=a.host, init_git=a.init_git,
+                                   default_harness=a.default_harness, meta=meta)
         elif a.project_op == "list":
             value = project_list(include_archived=a.all)
         elif a.project_op == "show":

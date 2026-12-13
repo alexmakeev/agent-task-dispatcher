@@ -154,6 +154,12 @@ def session_persisted(harness, session):
     return False
 
 
+def is_delegated_worker(db, task):
+    return bool(task["parent_task_id"] and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='work_edges'").fetchone() and db.execute(
+        "SELECT 1 FROM work_edges WHERE child_task=?", (task["task_id"],)).fetchone())
+
+
 def is_work_profile(db, run_id):
     exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='claude_work_profiles'").fetchone()
     return bool(exists and db.execute("SELECT 1 FROM claude_work_profiles WHERE run_id=?",(run_id,)).fetchone())
@@ -307,6 +313,14 @@ def start(task_id, run_id, work_folder=None, profile=None, write_mode=None, owne
         task=d.get(db,task_id)
         if task["run_id"]!=run_id:
             raise ValueError("run mismatch")
+        if is_delegated_worker(db,task):
+            if work_folder or profile or write_mode not in (None,"read_only") or owned_paths or allow_dirty:
+                raise ValueError("delegated worker is read-only")
+            parent_lease = db.execute("""SELECT l.meta FROM work_edges e JOIN folder_leases l
+                                        ON l.run_id=e.parent_run AND l.task_id=e.parent_task
+                                        WHERE e.child_run=? ORDER BY l.created DESC LIMIT 1""",(run_id,)).fetchone()
+            if parent_lease and json.loads(parent_lease[0]).get("strict_read_isolation"):
+                strict_read_isolation = True
         previous=reconcile(db,task)
         if previous:
             return dict(task_id=task_id,run_id=run_id,state=previous["state"],created=False)
@@ -410,6 +424,8 @@ def promote_work(task_id, folder, text, request_key, continue_session=False, wai
         db.execute("BEGIN IMMEDIATE")
         d.ensure_lease_schema(db)
         task=d.get(db,task_id)
+        if is_delegated_worker(db,task):
+            raise ValueError("delegated worker is read-only")
         run_id=task["run_id"]
         if task["host_ref"]!="mac" or task["harness"] not in WORK_HARNESSES:
             raise ValueError("work profile requires a registered harness on Mac")
@@ -1041,6 +1057,12 @@ def ensure_mode_schema():
 
 def check_observed(task, observed):
     """Compare the harness' own report of its permission/sandbox mode with the template. Raise on mismatch."""
+    if task.get("delegated_worker"):
+        expected = {"astra":{"sandbox":"readOnly","approvalPolicy":"never"},
+                    "claude":{"permissionMode":"plan"}, "neon":{"permission_mode":"plan"}}[task["harness"]]
+        if any(observed.get(key) != value for key,value in expected.items()):
+            raise ValueError("profile_mismatch")
+        return
     mode=task.get("trust_mode")
     if mode!=FULL_TRUST:
         return
@@ -1122,15 +1144,20 @@ def clarify(task_id, text, request_key=None):
     with old.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         task=d.get(db,task_id)
-        run_id=task["run_id"]
-        conv=reconcile(db,task)
-        if not conv:
-            return dict(state="unsupported",persisted=False,reason="no dedicated channel")
-        session_id=conv["session"]
-        existing=db.execute("SELECT 1 FROM messages WHERE run_id=? AND request_key=?",(run_id,request_key)).fetchone()
-        if not existing and (conv["state"] not in ACTIVE or task["archived"] or task["phase"] in d.END or task["cancel_requested"]):
-            return dict(state="failed",persisted=False,reason="channel_closed")
-        return persist(db,task,request_key,text,session_id)
+        return queue_text(db,task,text,request_key)
+
+
+def queue_text(db, task, text, request_key):
+    """Shared dialogue delivery, within the caller's transaction."""
+    run_id=task["run_id"]
+    conv=reconcile(db,task)
+    if not conv:
+        return dict(state="unsupported",persisted=False,reason="no dedicated channel")
+    session_id=conv["session"]
+    existing=db.execute("SELECT 1 FROM messages WHERE run_id=? AND request_key=?",(run_id,request_key)).fetchone()
+    if not existing and (conv["state"] not in ACTIVE or task["archived"] or task["phase"] in d.END or task["cancel_requested"]):
+        return dict(state="failed",persisted=False,reason="channel_closed")
+    return persist(db,task,request_key,text,session_id)
 
 
 def journal(task_id):
@@ -1150,13 +1177,26 @@ def journal(task_id):
 
 def command(task):
     preset=task["harness"]
+    if task.get("delegated_worker") and task["host_ref"] != "mac":
+        raise ValueError("worker launch outside grant")
     if task["host_ref"]=="mac":
         actual=Path(task["folder"]).resolve(strict=True)
         with old.connect() as db:
+            if task.get("delegated_worker"):
+                import delegation
+                delegation.check_launch(db,task,actual)
             if not any(actual.is_relative_to(r[0]) for r in db.execute("SELECT root FROM roots WHERE host='mac'")):
                 raise ValueError("unapproved_folder")
     run=task["run_id"]
     folder=str(actual) if task["host_ref"]=="mac" else task["folder"]
+    if task.get("delegated_worker") and preset == "astra":
+        return delegation.codex_command(task,folder),folder
+    if task.get("delegated_worker") and preset in ("claude","neon"):
+        import consult
+        argv,cwd = consult.build_consult_command(preset,folder)
+        if preset == "claude":
+            argv.extend(["--session-id",run,"--replay-user-messages"])
+        return argv,cwd
     if task.get("trust_mode")==FULL_TRUST:
         t,_=load_template()
         add=t["harness_profiles"][preset]["argv_add"]
@@ -1412,6 +1452,9 @@ class Channel:
                               (answer,self.session,detail,mid,run_id)).rowcount:
                 raise ValueError("worker_fenced")
             db.execute("UPDATE dispatch SET last_answer=? WHERE task_id=?",(preview,task_id))
+            if detail is None and self.task.get("delegation"):
+                import delegation
+                delegation.record(db,self.task,self.session,mid,answer)
             d.snapshot(db,task_id,"dialogue_steered_reply")
         d.flush(task_id)
 
@@ -1480,6 +1523,9 @@ class Channel:
                 self.task["observed_session"]=r["thread"]["id"]
                 check_observed(self.task,{"sandbox":(r.get("sandbox") or {}).get("type"),"approvalPolicy":r.get("approvalPolicy")})
                 self.bind(r["thread"]["id"],r["model"])
+                if self.task.get("delegated_worker"):
+                    import delegation
+                    delegation.verify_codex_inventory(self, deadline)
                 return
 
     def mark(self,mid,state):
@@ -1520,6 +1566,8 @@ class Channel:
                     self.steered[e["uuid"]]=True
                     self.mark(e["uuid"],"accepted")
                 if e.get("type")=="result":
+                    if self.task.get("delegated_worker") and not getattr(self,"profile_checked",False):
+                        raise ValueError("profile_mismatch")
                     if not receipt:
                         raise ValueError("unconfirmed_message")
                     if self.session!=(self.task.get("work_session") or self.task["run_id"]) or e.get("session_id")!=self.session or e.get("is_error") or e.get("subtype")!="success":
@@ -1550,6 +1598,8 @@ class Channel:
                         self.profile_checked=True
                     self.bind(e["conversation_id"],e.get("model"))
                 if e.get("event")=="result":
+                    if self.task.get("delegated_worker") and not getattr(self,"profile_checked",False):
+                        raise ValueError("profile_mismatch")
                     result=e["result"]
                     self.bind(result["conversation_id"])
                     if result.get("status")!="SUCCESS":
@@ -1665,6 +1715,9 @@ def work(task_id,run_id):
         task["owned_paths"] = op
         task["shared_locks"] = sl
         task["scope_rule"] = build_scope_rule(wm, op, sl) if (task["work_profile"] or wm is not None) else ""
+        import delegation
+        task["delegation"] = delegation.enabled(db, task)
+        task["delegated_worker"] = is_delegated_worker(db,task)
         task["depth"] = int(task.get("depth") or 0)
         if task["harness"]!="claude":
             # Codex threads and Antigravity conversations get their ID from the harness; resume uses the bound one.
@@ -1698,6 +1751,8 @@ def work(task_id,run_id):
                     db.execute("UPDATE tasks SET session_id=? WHERE task_id=?",(channel.session,task_id))
             while True:
                 channel.pulse()
+                if task["delegation"] and channel.session:
+                    delegation.drain(task_id,run_id,channel.session)
                 if consult_broker is not None:
                     with contextlib.suppress(Exception):
                         consult_broker.poll()
@@ -1737,6 +1792,8 @@ def work(task_id,run_id):
                 if not scope_injected and task.get("scope_rule") and (task["harness"] != "claude" or not task.get("work_profile")):
                     turn_text = task["scope_rule"] + "\n\n" + text
                     scope_injected = True
+                if task["delegation"] and msg["request_key"] == "@initial":
+                    turn_text = delegation.instructions(task) + "\n\n" + turn_text
                 before_snap, before_git = None, None
                 if task["host_ref"] == "mac" and task.get("write_mode") in ("scoped_write", "read_only"):
                     before_snap = d.snapshot_folder_state(task["folder"])
@@ -1765,6 +1822,7 @@ def work(task_id,run_id):
                     db.execute("UPDATE tasks SET phase='waiting_for_user',verified_at=?,heartbeat=?,summary='Ответ исполнителя получен' WHERE task_id=?",(now,now,task_id))
                     db.execute("UPDATE dispatch SET last_answer=?,actual_model=?,actual_effort='medium' WHERE task_id=?",(preview,channel.model,task_id))
                     db.execute("UPDATE conversations SET state='ready',heartbeat=? WHERE run_id=?",(now,run_id))
+                    delegation.record(db,task,channel.session,mid,answer)
                     d.snapshot(db,task_id,"dialogue_reply")
                 d.flush(task_id)
                 # Конец хода ≠ завершение карточки: регистрируется только финальный манифест, если исполнитель его записал
